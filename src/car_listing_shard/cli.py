@@ -22,6 +22,8 @@ from car_listing_shard.facet_retriever.contracts import FacetSearchQuery
 from car_listing_shard.facet_retriever.service import FacetRetrieverService
 from car_listing_shard.generation_pointer.contracts import PointerCommitRequest
 from car_listing_shard.generation_pointer.service import GenerationPointerService
+from car_listing_shard.publish_convergence.scenario import run_retry_convergence_scenario
+from car_listing_shard.publish_convergence.service import PublishRetryCoordinatorService
 from car_listing_shard.rollback_coordinator.service import RollbackCoordinatorService
 from car_listing_shard.shard_audit_trail.service import ShardAuditTrailService
 from car_listing_shard.tombstone_sweeper.contracts import TombstoneMarkRequest
@@ -255,6 +257,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("demo", help="Run full normal publish -> delist -> sweep -> rollback -> audit demo.")
     subparsers.add_parser("degraded", help="Run degraded/dirty feed, lock conflict, and zero-hit diagnostics.")
+    subparsers.add_parser(
+        "retry-demo",
+        help="Run the deterministic concurrent-conflict retry convergence / generation-chain scenario.",
+    )
 
     pub = subparsers.add_parser("publish", help="Parse a JSONL listing feed, build shards, and commit pointers.")
     pub.add_argument("--feed", required=True, help="Path to JSONL listing delta feed.")
@@ -262,6 +268,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pub.add_argument("--batch-seq", type=int, required=True, help="Point-in-time batch sequence ceiling.")
     pub.add_argument("--eval-ts-ms", type=int, default=None, help="Evaluation timestamp in epoch milliseconds.")
     pub.add_argument("--actor", type=str, default="cli_publisher", help="Operator identity for audit trail.")
+
+    pub_retry = subparsers.add_parser(
+        "publish-retry",
+        help="State-driven idempotent retry: reuse or mint generations per actual shard state into one chain.",
+    )
+    pub_retry.add_argument("--feed", required=True, help="Path to JSONL listing delta feed (same batch as the failed attempt).")
+    pub_retry.add_argument("--generation-id", required=True, help="Stable original generation ID G0 of the batch (reused across retries).")
+    pub_retry.add_argument("--batch-seq", type=int, required=True, help="Point-in-time batch sequence ceiling.")
+    pub_retry.add_argument("--batch-id", default=None, help="Logical publish batch id (default: batch_<generation-id>).")
+    pub_retry.add_argument("--eval-ts-ms", type=int, default=None, help="Evaluation timestamp in epoch milliseconds.")
+    pub_retry.add_argument("--actor", type=str, default="cli_retry_coordinator", help="Operator identity for audit trail.")
+    pub_retry.add_argument("--reason", type=str, default="cli_publish_retry", help="Reason recorded on chain transitions.")
+    pub_retry.add_argument(
+        "--no-ledger-tombstones",
+        action="store_true",
+        help="Do not fold active tombstone ledger VINs into the converged snapshot (default: fold).",
+    )
 
     delist = subparsers.add_parser("delist", help="Write sold/delisted vehicle tombstones into SQLite WAL.")
     delist.add_argument("--vin", action="append", default=[], help="Vehicle VIN to mark sold/delisted.")
@@ -304,6 +327,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "retry-demo":
+        output = run_retry_convergence_scenario(Path(args.data_dir) if args.data_dir else None)
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0
+
     data_dir = Path(args.data_dir) if args.data_dir else Path("./runtime_data")
     ledger = ShardLedgerDB(data_dir)
     topology = load_topology_config()
@@ -321,6 +349,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         committed = pointer_svc.commit_build_result(built, actor=args.actor)
         output = {"parse": parsed.to_dict(), "build": built.to_dict(), "commit": committed.to_dict()}
+    elif args.command == "publish-retry":
+        retry_svc = PublishRetryCoordinatorService(ledger, topology)
+        result = retry_svc.retry_publish(
+            generation_id=args.generation_id,
+            target_batch_seq=args.batch_seq,
+            feed_path=args.feed,
+            batch_id=args.batch_id,
+            evaluation_ts_ms=args.eval_ts_ms,
+            actor=args.actor,
+            reason=args.reason,
+            apply_ledger_tombstones=not args.no_ledger_tombstones,
+        )
+        output = result.to_dict()
     elif args.command == "delist":
         sweeper_svc = TombstoneSweeperService(ledger)
         reqs: list[TombstoneMarkRequest] = []

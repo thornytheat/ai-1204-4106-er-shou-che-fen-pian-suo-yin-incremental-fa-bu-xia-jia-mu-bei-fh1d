@@ -45,6 +45,18 @@ class ShardIntegrityError(ShardDomainError):
     """Raised when shard manifest checksum or zombie invariants are broken."""
 
 
+class GenerationImmutabilityError(ShardDomainError):
+    """Raised when a retry would overwrite an already registered/effective generation."""
+
+    def __init__(self, shard_key: str, generation_id: str, detail: str = "") -> None:
+        self.shard_key = shard_key
+        self.generation_id = generation_id
+        super().__init__(
+            f"Generation '{generation_id}' for shard '{shard_key}' is immutable and must not be "
+            f"rewritten by retry. {detail}".strip()
+        )
+
+
 def canonical_digest(payload: Any) -> str:
     """Compute a deterministic SHA-256 hex digest over canonical JSON."""
     serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -154,6 +166,68 @@ class ShardLedgerDB:
         checksum TEXT NOT NULL,
         report_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS publish_batches (
+        batch_id TEXT PRIMARY KEY,
+        original_generation_id TEXT NOT NULL,
+        content_fingerprint TEXT NOT NULL,
+        target_batch_seq INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        actor TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        converged_at_ms INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS publish_chain_links (
+        link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL,
+        shard_key TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        generation_id TEXT NOT NULL,
+        content_fingerprint TEXT NOT NULL,
+        link_role TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        from_generation_id TEXT,
+        pointer_version_before INTEGER NOT NULL,
+        pointer_version_after INTEGER NOT NULL,
+        manifest_checksum TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        UNIQUE (batch_id, shard_key, generation_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS publish_batch_shards (
+        batch_id TEXT NOT NULL,
+        shard_key TEXT NOT NULL,
+        original_generation_id TEXT NOT NULL,
+        converged_generation_id TEXT NOT NULL,
+        content_fingerprint TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        pointer_version_before INTEGER NOT NULL,
+        pointer_version_after INTEGER NOT NULL,
+        pointer_advanced INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (batch_id, shard_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS publish_retry_attempts (
+        attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL,
+        attempt_no INTEGER NOT NULL,
+        round_no INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        conflict_detail TEXT,
+        decisions_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_publish_chain_batch
+        ON publish_chain_links (batch_id, shard_key, position);
+    CREATE INDEX IF NOT EXISTS idx_publish_attempts_batch
+        ON publish_retry_attempts (batch_id, attempt_no);
     """
 
     def __init__(self, data_dir: Path | str) -> None:

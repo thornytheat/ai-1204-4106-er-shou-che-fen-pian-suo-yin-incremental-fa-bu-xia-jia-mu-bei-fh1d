@@ -27,6 +27,15 @@
    - 零命中或空桶场景安全输出 `is_empty_result=True`、`coverage_ratio=0.0` 及 `None` 条件均值。
 7. **跨模块一致性审计（M7 `shard_audit_trail`）**
    - 联动 M3、M4、M5、M6 交叉核验：磁盘清单校验和、注册文档数 vs 清单文档数 vs 实际可检索文档数、物理僵尸数为 0、指针版本单调递增及回滚工单完整，落盘至 `audit_records`。
+8. **重试收敛与世代链（M8 `publish_convergence`）**
+   - 同一发布批次以稳定的原始世代号 G0 为锚点（`batch_id` 默认 `batch:<generation_id>`），重试时按每个分片的**实际账本状态**逐片判定，而不是全局复用或全局新开世代：
+     - 活跃指针已指向与重试内容指纹（剔除 `generation_id` 的语义内容 SHA-256）相同的世代 → `already_converged`：不新增世代、不写迁移、不推进 `pointer_version`，纯幂等成功；
+     - G0 已注册且内容指纹一致但尚未指向 → `reuse_original`：复用不可变 G0 制品并以最新版本号接入，立即补齐此前部分成功的分片；
+     - G0 从未落盘 → `create_original`；
+     - G0 已注册但内容因晚到下架等发生变化 → 绝不改写 G0，改为铸造内容寻址后继 `G0__r<content_fp12>`（`mint_retry_generation`），已存在同内容后继则 `reuse_registered`。
+   - 所有指针切换仍经 M4 `BEGIN IMMEDIATE` + `expected_version` 乐观锁；遇到 `StalePointerVersionError` 时以最新实际状态重规划并有限轮次重驱（默认 4 轮）。
+   - 收敛时把 `tombstone_ledger` 中该分片的 `active_tombstone`（含 `shard_key='*'`）与报文中的下架 VIN 一并从合并快照物理剔除，晚到下架记录在恢复后不会重新进入全国检索；M5 回滚到 G0 时的墓碑防复活守卫继续生效。
+   - 批次、逐片收敛状态与追加式链环分别落盘 `publish_batches`、`publish_batch_shards`、`publish_chain_links`、`publish_retry_attempts`，每个分片得到一条从 G0 出发、位置连续、可经 M5 按批次回滚到 G0 的线性世代链。
 
 ## 2. 模块依赖拓扑（无环 DAG）
 
@@ -48,6 +57,9 @@ facet_retriever (M6)
         │
         ▼
 shard_audit_trail (M7)
+
+publish_convergence (M8) 编排 M1/M2/M3/M4（CLI / HTTP 重试入口），
+把冲突重试按实际状态收敛为 M4/M5 可回滚的单条世代链
 ```
 
 跨模块导入严格限制在 `__init__`、`contracts`、`service` 公开边界，不穿透兄弟模块私有算法文件。
@@ -62,12 +74,17 @@ shard_audit_trail (M7)
 | `tombstone_ledger` | `(vin, shard_key)` | `reason, sold_at_ms, swept_generation_id, status` | 已售/下架车源逻辑墓碑与清理状态 |
 | `cache_control` | `scope_key` | `cache_epoch, policy_digest, updated_at_ms, last_reason` | 全局缓存失效纪元与策略摘要 |
 | `audit_records` | `audit_id` | `active_shard_count, zombie_count, mismatch_count, passed, checksum, report_json` | 跨模块审计证书持久化台账 |
+| `publish_batches` | `batch_id` | `original_generation_id, content_fingerprint, target_batch_seq, status, attempt_count, request_digest` | 逻辑发布批次锚点（稳定 G0）与重试次数/收敛状态 |
+| `publish_chain_links` | `link_id` | `batch_id, shard_key, position, generation_id, content_fingerprint, link_role, decision, versions, manifest_checksum` | 追加式批次世代链环（每分片从 G0 起线性编号，`(batch,shard,generation)` 唯一） |
+| `publish_batch_shards` | `(batch_id, shard_key)` | `converged_generation_id, decision, pointer_version_before/after, pointer_advanced` | 每批次每分片的最新收敛判定 |
+| `publish_retry_attempts` | `attempt_id` | `batch_id, attempt_no, round_no, outcome, conflict_detail, decisions_json` | 重试调用与乐观锁重驱轮次诊断台账 |
 
 ## 4. HTTP JSON API 契约
 
 - `GET /healthz`：服务存活状态、活跃分片数与当前 `cache_epoch`。
 - `GET /routes`：返回全部注册路由清单。
-- `POST /api/publish`：输入 `{generation_id, batch_seq, evaluation_ts_ms, records, expected_versions?}`，返回解析报告、构建结果与指针提交结果；版本冲突返回 `409`。
+- `POST /api/publish`：输入 `{generation_id, batch_seq, evaluation_ts_ms, records, expected_versions?}`，返回解析报告、构建结果与指针提交结果；版本冲突返回 `409`。当请求携带 `batch_id`/`idempotency_key` 或 `converge=true` 时改走 M8 状态驱动收敛，返回 `{mode: "converged_retry", convergence: ...}`。
+- `POST /api/publish/retry`：M8 重试收敛入口，输入 `{generation_id(稳定 G0), batch_id?, batch_seq, evaluation_ts_ms, records, feed_delist_vins?, apply_ledger_tombstones?, max_rounds?}`，返回逐片 `ConvergenceDecision`、`decision_counts`、幂等标志与完整 `chain`；同内容重复调用返回 `idempotent=true` 且不推进任何指针版本；重驱耗尽仍冲突时返回 `409`。
 - `POST /api/delist`：输入 `{items: [{vin, reason, sold_at_ms, shard_key?}]}`，写入墓碑并刷新缓存纪元。
 - `POST /api/sweep`：输入 `{shard_keys?, min_zombie_ratio?, actor?}`，执行物理压缩清理并返回清除统计。
 - `POST /api/rollback`：输入 `{target_generation_id?, shard_keys?, actor?, reason?}`，执行多分片原子回滚并返回 `RollbackTicket`。

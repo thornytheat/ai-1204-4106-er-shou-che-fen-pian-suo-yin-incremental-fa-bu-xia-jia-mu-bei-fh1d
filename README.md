@@ -13,6 +13,7 @@
 - **多分片原子回滚与缓存失效（`rollback_coordinator`）**：预校验目标世代清单完整性、防止已售车源在旧世代复活，并同步递增 `cache_epoch` 即时驱逐过期查询缓存。
 - **异构融合分面检索（`facet_retriever`）**：采用分通道归一化 RRF 与有界指数邻近度融合文本 BM25 及价格/里程/车龄信号，并在零命中或空桶场景下安全返回结构化指标。
 - **跨模块审计台账（`shard_audit_trail`）**：联动校验活跃指针、磁盘清单校验和、文档数一致性、零物理僵尸约束与回滚血缘，生成持久化审计单。
+- **冲突重试收敛与世代链（`publish_convergence`，兼容包 `publish_retry`）**：并发分片切换遇到版本冲突后，按每个分片的实际指针/世代/墓碑状态判定复用原世代号 G0 还是铸造内容寻址后继；重试绝不改写已生效世代，相同内容重试不新增世代、不推进分片版本，晚到下架墓碑折叠进收敛快照，把同一批的多次重试收敛成一条可回滚的线性世代链（`POST /api/publish/retry`、`publish-retry` / `retry-demo` CLI）。
 
 ## 快速运行
 
@@ -21,13 +22,22 @@
 ```bash
 PYTHONPATH=src python3 -m car_listing_shard.cli demo
 PYTHONPATH=src python3 -m car_listing_shard.cli degraded
+PYTHONPATH=src python3 -m car_listing_shard.cli retry-demo
 ```
+
+`retry-demo` 确定性复现“部分分片已切到 G0 + 陈旧版本冲突 + 晚到下架”的完整场景，输出首次收敛判定、第二次幂等重试、G0 字节级不可改写证据、世代链、全国检索隐藏与批次回滚审计。
 
 ### 2. 运行单步分片管理命令
 
 ```bash
 PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data publish \
   --feed sample_data/national_listings_gen1.jsonl --generation-id gen_01 --batch-seq 1 --eval-ts-ms 1765000000000
+
+# 冲突后的状态驱动重试：沿用稳定原世代号 gen_01 / 同一 batch，系统按实际状态逐片收敛
+# （已同内容生效的分片幂等跳过；G0 内容一致则复用；晚到下架导致内容变化才铸造 G0__r<fp> 后继）
+PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data publish-retry \
+  --feed sample_data/national_listings_gen1.jsonl --generation-id gen_01 --batch-seq 1 \
+  --eval-ts-ms 1765000000000 --batch-id batch_gen_01
 
 PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data delist \
   --file sample_data/sold_delist_tombstones.jsonl
@@ -61,10 +71,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ## 目录结构
 
 - `src/car_listing_shard/core/`：SQLite WAL 账本、原子 JSON 读写、拓扑配置加载与领域异常
-- `src/car_listing_shard/<module>/`：7 个物理隔离的业务子包（各自包含 `__init__.py`、`contracts.py`、核心算法模块与 `service.py`）
-- `src/car_listing_shard/cli.py`：命令行入口
-- `src/car_listing_shard/api.py`：标准库 `ThreadingHTTPServer` 与无副作用 `dispatch_call` 路由层
+- `src/car_listing_shard/<module>/`：8 个物理隔离的业务子包（各自包含 `__init__.py`、`contracts.py`、核心算法模块与 `service.py`），其中 `publish_convergence/`（含兼容别名包 `publish_retry/`）负责冲突重试收敛与世代链
+- `src/car_listing_shard/cli.py`：命令行入口（`demo` / `degraded` / `retry-demo` / `publish` / `publish-retry` / `delist` / `sweep` / `rollback` / `search`）
+- `src/car_listing_shard/api.py`：标准库 `ThreadingHTTPServer` 与无副作用 `dispatch_call` 路由层（含 `POST /api/publish/retry`）
 - `configs/shard_topology.json`：全国大区、价格带、里程分级、渠道权重与排序参数配置
 - `sample_data/`：全国车源两代增量样本、下架墓碑样本、冲突退化报文与回滚演练配置
-- `tests/`：每模块独立 `unittest` 测试套件与端到端集成测试
-- `docs/DEPTH.md` 与 `docs/SPEC.md`：模块架构、工程陷阱登记与契约规范
+- `tests/`：每模块独立 `unittest` 测试套件、端到端集成测试与 `test_publish_convergence.py` 重试收敛专项测试
+- `docs/DEPTH.md` 与 `docs/SPEC.md`：模块架构、工程陷阱登记（TRAP-19~60）与契约规范

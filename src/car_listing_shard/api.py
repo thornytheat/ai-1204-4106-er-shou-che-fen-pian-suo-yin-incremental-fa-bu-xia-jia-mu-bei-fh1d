@@ -24,6 +24,8 @@ from car_listing_shard.core.shard_ledger_db import (
 from car_listing_shard.facet_retriever.contracts import FacetSearchQuery
 from car_listing_shard.facet_retriever.service import FacetRetrieverService
 from car_listing_shard.generation_pointer.service import GenerationPointerService
+from car_listing_shard.publish_convergence.contracts import PublishConvergenceRequest
+from car_listing_shard.publish_convergence.service import PublishRetryCoordinatorService
 from car_listing_shard.rollback_coordinator.service import RollbackCoordinatorService
 from car_listing_shard.shard_audit_trail.service import ShardAuditTrailService
 from car_listing_shard.tombstone_sweeper.contracts import TombstoneMarkRequest
@@ -34,6 +36,8 @@ ROUTE_SPEC = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness check and active shard summary"},
     {"method": "GET", "path": "/routes", "summary": "List available JSON API endpoints"},
     {"method": "POST", "path": "/api/publish", "summary": "Parse listing deltas, build shard generation, commit pointers"},
+    {"method": "POST", "path": "/api/publish/retry", "summary": "State-driven retry convergence: reuse or mint generations per actual shard state into one chain"},
+    {"method": "GET", "path": "/api/publish/chain", "summary": "Inspect the converged rollbackable generation chain of a publish batch (?batch_id=...)"},
     {"method": "POST", "path": "/api/delist", "summary": "Write sold/delisted vehicle tombstones into SQLite WAL"},
     {"method": "POST", "path": "/api/sweep", "summary": "Physically vacuum tombstoned zombie listings from active shards"},
     {"method": "POST", "path": "/api/rollback", "summary": "Atomically roll back shards and invalidate query cache epoch"},
@@ -54,6 +58,14 @@ class ShardApiContext:
         self.pointers = GenerationPointerService(self.ledger)
         self.sweeper = TombstoneSweeperService(self.ledger)
         self.rollback = RollbackCoordinatorService(self.ledger)
+        self.retry_coordinator = PublishRetryCoordinatorService(
+            self.ledger,
+            self.topology,
+            parser=self.parser,
+            builder=self.builder,
+            pointers=self.pointers,
+            sweeper=self.sweeper,
+        )
         self.retriever = FacetRetrieverService(self.ledger, self.topology)
         self.auditor = ShardAuditTrailService(self.ledger)
 
@@ -68,6 +80,45 @@ def _optional_int(val: Any) -> int | None:
     if val is None or val == "":
         return None
     return int(val)
+
+
+def _build_convergence_request(payload: dict[str, Any]) -> PublishConvergenceRequest:
+    """Map an HTTP publish/retry body to the state-driven convergence contract."""
+    generation_id = str(payload.get("generation_id", "")).strip()
+    batch_id = (
+        payload.get("batch_id")
+        or payload.get("idempotency_key")
+        or payload.get("publish_batch_id")
+        or payload.get("batch_key")
+    )
+    feed_delist = payload.get("feed_delist_vins") or []
+    expected = payload.get("expected_versions")
+    return PublishConvergenceRequest(
+        generation_id=generation_id,
+        batch_id=str(batch_id) if batch_id else None,
+        target_batch_seq=int(payload.get("batch_seq", 1)),
+        raw_rows=payload.get("records") if isinstance(payload.get("records"), list) else None,
+        evaluation_ts_ms=_optional_int(payload.get("evaluation_ts_ms")),
+        feed_delist_vins=tuple(str(v) for v in feed_delist if isinstance(v, str)),
+        expected_versions=expected if isinstance(expected, dict) else None,
+        actor=str(payload.get("actor", "api_retry_coordinator")),
+        reason=str(payload.get("reason", "api_publish_retry")),
+        apply_ledger_tombstones=bool(payload.get("apply_ledger_tombstones", True)),
+        max_rounds=int(payload.get("max_rounds", 4)),
+    )
+
+
+def _payload_requests_convergence(payload: dict[str, Any]) -> bool:
+    """Detect retry/convergence intent across the field vocabularies callers may use."""
+    return bool(
+        payload.get("converge", False)
+        or payload.get("retry", False)
+        or payload.get("is_retry", False)
+        or payload.get("batch_id")
+        or payload.get("idempotency_key")
+        or payload.get("publish_batch_id")
+        or payload.get("batch_key")
+    )
 
 
 def dispatch_call(
@@ -101,6 +152,27 @@ def dispatch_call(
                 "routes": ROUTE_SPEC,
             }
 
+        if verb == "GET" and clean_path == "/api/publish/chain":
+            batch_id = (qparams.get("batch_id") or [""])[0].strip()
+            if not batch_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "batch_id query parameter is required"}
+            try:
+                chain = ctx.retry_coordinator.get_generation_chain(batch_id)
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": "unknown_publish_batch", "detail": str(exc)}
+            return HTTPStatus.OK, chain
+
+        if verb == "POST" and clean_path == "/api/publish/retry":
+            generation_id = str(payload.get("generation_id", "")).strip()
+            if not generation_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "generation_id is required"}
+            if not isinstance(payload.get("records"), list):
+                return HTTPStatus.BAD_REQUEST, {"error": "records must be a JSON list"}
+            result = ctx.retry_coordinator.converge_publish(
+                _build_convergence_request(payload)
+            )
+            return HTTPStatus.OK, result.to_dict()
+
         if verb == "POST" and clean_path == "/api/publish":
             generation_id = str(payload.get("generation_id", "")).strip()
             if not generation_id:
@@ -110,6 +182,16 @@ def dispatch_call(
             records_raw = payload.get("records")
             if not isinstance(records_raw, list):
                 return HTTPStatus.BAD_REQUEST, {"error": "records must be a JSON list"}
+
+            # Retry/convergence mode: explicit batch id / idempotency key / retry flag routes
+            # through the state-driven coordinator instead of the strict one-shot publish.
+            if _payload_requests_convergence(payload):
+                conv_request = _build_convergence_request(payload)
+                result = ctx.retry_coordinator.converge_publish(conv_request)
+                return HTTPStatus.OK, {
+                    "mode": "converged_retry",
+                    "convergence": result.to_dict(),
+                }
 
             parsed = ctx.parser.parse_rows(records_raw, evaluation_ts_ms=eval_ts_ms)
             built = ctx.builder.build_generation(
